@@ -2286,23 +2286,24 @@ const NAV_ICONS={
   history:'<path d="M4 19V5M4 19h16"/><path d="M8 15l3-4 3 2 5-7"/>',
   items:'<path d="M9 6h11M9 12h11M9 18h11"/><circle cx="5" cy="6" r="1"/><circle cx="5" cy="12" r="1"/><circle cx="5" cy="18" r="1"/>',
   settings:'<circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/>',
+  activity:'<path d="M3 12h4l3-8 4 16 3-8h4"/>',
   home:'<path d="M4 11l8-7 8 7"/><path d="M6 10v9h12v-9"/>'
 };
 const scorecardTabs=()=>[['checkin',isDaily()?'Today':'Check-in'],['score',S.template.score_label],['history','History'],['items','Items'],['settings','Settings']];
-const homeTabs=()=>[['home','Scorecards'],['settings','Settings']];
+const homeTabs=()=>[['home','Scorecards'],['activity','Activity'],['settings','Settings']];
 function navTo(k){
   if(k==='home'){ if(S.template) goHome(); else { S.tab='home'; render(); } return; }
   S.tab=k; window.scrollTo(0,0); render();
 }
 function setHeader(){
   const t=$("hdrTitle"); if(!t) return;
-  t.textContent=S.tab==='settings'?'Settings':(S.template?S.template.name:'Scorecards');
+  t.textContent=S.tab==='settings'?'Settings':(S.tab==='activity'?'Activity':(S.template?S.template.name:'Scorecards'));
 }
 /* The tab bar lives at the bottom of the screen, within thumb reach. */
 function renderNav(tabs){
   const n=$("bottomNav"); if(!n) return;
   if(!tabs){ n.style.display="none"; n.innerHTML=""; return; }
-  const cur=(S.template&&S.card)?S.tab:(S.tab==='settings'?'settings':'home');
+  const cur=(S.template&&S.card&&S.tab!=='activity')?S.tab:(S.tab==='settings'?'settings':(S.tab==='activity'?'activity':'home'));
   n.innerHTML=tabs.map(t=>'<button class="nb '+(cur===t[0]?'on':'')+'" onclick="navTo(\''+t[0]+'\')">'
     +'<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'+(NAV_ICONS[t[0]]||'')+'</svg>'
     +'<span>'+esc(t[1])+'</span></button>').join('');
@@ -2311,16 +2312,121 @@ function renderNav(tabs){
 /* Header content lines up with the page body, which is only as wide as it needs to be on desktop. */
 function syncWidth(){ try{ const a=$('app'); document.documentElement.style.setProperty('--appw',(a?a.offsetWidth:520)+'px'); }catch(e){} }
 try{ new ResizeObserver(syncWidth).observe($('app')); }catch(e){}
+/* ===================================================================
+   ACTIVITY TRACKER (sql/20). A week grid of daily counts, one row per
+   person per day in sc_activity_log. Everyone sees and edits only their
+   own numbers; admins can pick anyone from the list and look (read only).
+   =================================================================== */
+const ACT_SECTIONS=[
+  {t:'Calls',r:[['talk_tos',"Talk-tos"],['voicemails','Voicemails'],['asks','Asks'],['dials',null]]},
+  {t:'Meetings and events',r:[['f2f','Face to face'],['appts','Appointments set'],['events','Events']]},
+  {t:'Outreach',r:[['notes','Handwritten notes'],['reviews_asked','Reviews asked'],['reviews_done','Reviews received']]},
+  {t:'Content',r:[['content_hours','Content hours'],['posts','Social posts']]},
+  {t:'Pipeline',r:[['leads','Leads'],['preapprovals','Pre-approvals'],['apps','Applications'],['deals','Deals'],['closings','Closings']]},
+  {t:'Time',r:[['green_hours','Green time (h)']]}
+];
+S.act={week:null,who:null,rows:{},people:[],key:'',err:''};
+const actDayL=['M','T','W','Th','F'];
+function actAdd(ds,n){ const d=new Date(ds+'T12:00:00'); d.setDate(d.getDate()+n); return ymd(d); }
+function actMonday(d){ const x=new Date(d.getFullYear(),d.getMonth(),d.getDate(),12); x.setDate(x.getDate()-((x.getDay()+6)%7)); return ymd(x); }
+const actDays=()=>[0,1,2,3,4].map(i=>actAdd(S.act.week,i));
+const actVal=(day,k)=>{ const m=(S.act.rows[day]||{}); const v=Number(m[k]); return isNaN(v)?0:v; };
+const actSum=k=>actDays().reduce((a,d)=>a+actVal(d,k),0);
+const actMine=()=>!S.act.who||S.act.who===S.profile.user_id;
+function actEnsure(){
+  const a=S.act;
+  if(!a.week){ a.week=actMonday(new Date()); a.who=S.profile.user_id; }
+  if(S.isAdmin&&!a.people.length&&!a.peopleLoading){
+    a.peopleLoading=true;
+    SB.rpc('sc_activity_people').then(({data})=>{ a.people=data||[]; a.peopleLoading=false; if(S.tab==='activity') render(); });
+  }
+  const k=a.week+'|'+a.who;
+  if(a.key===k) return;
+  a.key=k; a.rows={};
+  SB.from('sc_activity_log').select('day,metrics').eq('owner',a.who).gte('day',a.week).lte('day',actAdd(a.week,4))
+    .then(({data,error})=>{
+      if(a.key!==k) return;
+      if(error){ a.err=error.message; } else { a.err=''; (data||[]).forEach(r=>{ a.rows[r.day]=r.metrics||{}; }); }
+      if(S.tab==='activity') render();
+    });
+}
+function actWeekGo(n){ S.act.week=n===0?actMonday(new Date()):actAdd(S.act.week,n*7); render(); }
+function actWho(v){ S.act.who=v; render(); }
+async function actSet(day,k,raw){
+  if(!actMine()) return;
+  const v=raw===''?0:Math.max(0,Number(raw)||0);
+  const cur=Object.assign({},S.act.rows[day]||{});
+  if((Number(cur[k])||0)===v) return;
+  cur[k]=v; S.act.rows[day]=cur; actTotals();
+  const msg=$('actMsg'); if(msg) msg.textContent='Saving...';
+  const {error}=await SB.from('sc_activity_log').upsert({owner:S.profile.user_id,day:day,metrics:cur,updated_at:new Date().toISOString()},{onConflict:'owner,day'});
+  if(msg) msg.textContent=error?('Not saved: '+error.message):'Saved';
+}
+function actDials(day){ return actVal(day,'talk_tos')+actVal(day,'voicemails'); }
+function actTotals(){
+  const days=actDays();
+  ACT_SECTIONS.forEach(sec=>sec.r.forEach(r=>{
+    const el=$('actT_'+r[0]); if(!el) return;
+    const t=r[0]==='dials'?days.reduce((a,d)=>a+actDials(d),0):actSum(r[0]);
+    el.textContent=t?String(Math.round(t*10)/10):'';
+  }));
+  days.forEach(d=>{ const el=$('actD_'+d); if(el){ const t=actDials(d); el.textContent=t||''; } });
+  const dials=actSum('talk_tos')+actSum('voicemails'), tt=actSum('talk_tos'), gh=actSum('green_hours'), asks=actSum('asks'), leads=actSum('leads');
+  const sm=$('actSummary'); if(sm) sm.innerHTML='Dials <b>'+dials+'</b> &middot; answer rate <b>'+(dials?Math.round(tt/dials*100):0)+'%</b> &middot; dials per green hour <b>'+(gh?(dials/gh).toFixed(1):'0')+'</b> &middot; asks to leads <b>'+(asks?Math.round(leads/asks*100):0)+'%</b>';
+}
+function activityHtml(){
+  const a=S.act; if(!a.week){ a.week=actMonday(new Date()); a.who=S.profile.user_id; }
+  const days=actDays(), today=ymd(new Date()), mine=actMine();
+  const th='padding:6px 4px;text-align:center;font-weight:600;color:var(--muted);font-size:calc(13px*var(--z))';
+  let h='<div class="h1">Activity</div><div class="sub">Daily counts for the week. Edit any box and it saves on its own.</div>';
+  if(a.err) h+='<div class="card" style="color:var(--alert)">'+esc(a.err)+'</div>';
+  if(S.isAdmin&&a.people.length){
+    h+='<div style="margin-bottom:10px"><select onchange="actWho(this.value)" style="padding:10px;border-radius:8px;background:var(--well);color:var(--bone);border:1px solid var(--line);font-size:calc(15px*var(--z))">'
+      +a.people.map(p=>'<option value="'+p.user_id+'"'+(p.user_id===a.who?' selected':'')+'>'+esc(p.display_name||p.email)+(p.user_id===S.profile.user_id?' (me)':'')+'</option>').join('')+'</select>'
+      +(mine?'':' <span class="sub" style="margin:0 0 0 8px">Viewing only</span>')+'</div>';
+  }
+  h+='<div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap"><button class="pick" onclick="actWeekGo(-1)">&larr; Previous</button><button class="pick" onclick="actWeekGo(0)">This week</button><button class="pick" onclick="actWeekGo(1)">Next &rarr;</button>'
+    +'<span class="sub" style="margin:0 0 0 6px">Week of '+a.week+'</span><span id="actMsg" class="sub" style="margin:0 0 0 auto"></span></div>';
+  h+='<div class="card" style="padding:8px;overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:calc(15px*var(--z))"><thead><tr><th style="'+th+';text-align:left"></th>'
+    +days.map((d,i)=>'<th style="'+th+(d===today?';color:var(--accent)':'')+'">'+actDayL[i]+'<div style="font-weight:400;font-size:calc(11px*var(--z))">'+(Number(d.slice(5,7)))+'/'+(Number(d.slice(8)))+'</div></th>').join('')
+    +'<th style="'+th+'">Week</th></tr></thead>';
+  ACT_SECTIONS.forEach(sec=>{
+    h+='<tbody><tr><td colspan="7" style="padding:12px 6px 4px;font-weight:700;color:var(--gold);font-size:calc(13px*var(--z));letter-spacing:.04em;text-transform:uppercase">'+esc(sec.t)+'</td></tr>';
+    sec.r.forEach(r=>{
+      if(r[0]==='dials'){
+        h+='<tr style="border-top:1px solid var(--line)"><td style="padding:6px;color:var(--muted)">Total calls</td>'
+          +days.map(d=>'<td id="actD_'+d+'" style="text-align:center;color:var(--muted)">'+(actDials(d)||'')+'</td>').join('')
+          +'<td id="actT_dials" style="text-align:center;font-weight:700"></td></tr>';
+        return;
+      }
+      h+='<tr style="border-top:1px solid var(--line)"><td style="padding:6px">'+esc(r[1])+'</td>'
+        +days.map(d=>{ const v=actVal(d,r[0]); return '<td style="padding:3px;text-align:center"><input type="number" min="0" step="'+(r[0]==='content_hours'||r[0]==='green_hours'?'0.5':'1')+'" inputmode="decimal" value="'+(v||'')+'"'+(mine?'':' disabled')+' onchange="actSet(\''+d+'\',\''+r[0]+'\',this.value)" style="width:52px;padding:8px 2px;text-align:center;border-radius:7px;border:1px solid '+(d===today?'var(--accent)':'var(--line)')+';background:var(--well);color:var(--bone);font-size:calc(15px*var(--z))"></td>'; }).join('')
+        +'<td id="actT_'+r[0]+'" style="text-align:center;font-weight:700"></td></tr>';
+    });
+    h+='</tbody>';
+  });
+  h+='</table></div><div class="card" id="actSummary"></div>';
+  setTimeout(actTotals,0);
+  return h;
+}
+
 function render(){
   const app=$("app");
   app.classList.toggle('narrow',S.tab==='settings'||S.tab==='items'||S.tab==='score'||!(S.template&&S.card)&&S.template);
-  app.classList.toggle('wide',!!(S.template&&S.card&&S.tab==='history'&&S.histView==='grid'));
+  app.classList.toggle('wide',!!(S.template&&S.card&&S.tab==='history'&&S.histView==='grid')||(S.tab==='activity'&&!(S.template&&S.card)));
   if(S.tab!=='items'){ S.keepShown={}; S.editItem=null; }
   renderSheet();
   setHeader();
   if(S.tab==='settings'){
     renderNav((S.template&&S.card)?scorecardTabs():homeTabs());
     app.innerHTML=settingsHtml()+footerHtml();
+    return;
+  }
+  if(S.tab==='activity'&&S.template&&S.card) S.tab='checkin';
+  if(S.tab==='activity'){
+    renderNav(homeTabs());
+    app.innerHTML=activityHtml()+footerHtml();
+    actEnsure();
     return;
   }
   if(!S.template){
