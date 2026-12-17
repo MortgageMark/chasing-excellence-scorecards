@@ -405,7 +405,7 @@ Resources:`;for(let t of c){if(!t||typeof t!=`string`)throw Error(`@supabase/aut
 </script>
 
 <script>
-const APP_RELEASE=32;
+const APP_RELEASE=33;
 const BUILD_ID="__BUILD_ID__";
 
 const SUPA_URL="https://vybypyeyzfgakenkotbw.supabase.co";
@@ -2287,23 +2287,24 @@ const NAV_ICONS={
   items:'<path d="M9 6h11M9 12h11M9 18h11"/><circle cx="5" cy="6" r="1"/><circle cx="5" cy="12" r="1"/><circle cx="5" cy="18" r="1"/>',
   settings:'<circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/>',
   activity:'<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+  coaching:'<path d="M4 5h6a2 2 0 012 2v13a2 2 0 00-2-2H4zM20 5h-6a2 2 0 00-2 2v13a2 2 0 012-2h6z"/>',
   home:'<path d="M4 11l8-7 8 7"/><path d="M6 10v9h12v-9"/>'
 };
 const scorecardTabs=()=>[['checkin',isDaily()?'Today':'Check-in'],['score',S.template.score_label],['history','History'],['items','Items'],['settings','Settings']];
-const homeTabs=()=>[['home','Scorecards'],['activity','Activity'],['settings','Settings']];
+const homeTabs=()=>[['home','Scorecards'],['activity','Activity']].concat(S.isAdmin?[['coaching','Coaching']]:[],[['settings','Settings']]);
 function navTo(k){
   if(k==='home'){ if(S.template) goHome(); else { S.tab='home'; render(); } return; }
   S.tab=k; window.scrollTo(0,0); render();
 }
 function setHeader(){
   const t=$("hdrTitle"); if(!t) return;
-  t.textContent=S.tab==='settings'?'Settings':(S.tab==='activity'?'Activity':(S.template?S.template.name:'Scorecards'));
+  t.textContent=S.tab==='settings'?'Settings':(S.tab==='activity'?'Activity':S.tab==='coaching'?'Coaching':(S.template?S.template.name:'Scorecards'));
 }
 /* The tab bar lives at the bottom of the screen, within thumb reach. */
 function renderNav(tabs){
   const n=$("bottomNav"); if(!n) return;
   if(!tabs){ n.style.display="none"; n.innerHTML=""; return; }
-  const cur=(S.template&&S.card&&S.tab!=='activity')?S.tab:(S.tab==='settings'?'settings':(S.tab==='activity'?'activity':'home'));
+  const cur=(S.template&&S.card&&S.tab!=='activity'&&S.tab!=='coaching')?S.tab:(['settings','activity','coaching'].includes(S.tab)?S.tab:'home');
   n.innerHTML=tabs.map(t=>'<button class="nb '+(cur===t[0]?'on':'')+'" onclick="navTo(\''+t[0]+'\')">'
     +'<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'+(NAV_ICONS[t[0]]||'')+'</svg>'
     +'<span>'+esc(t[1])+'</span></button>').join('');
@@ -2410,6 +2411,131 @@ function activityHtml(){
   return h;
 }
 
+/* ===================================================================
+   COACHING (sql/21). Checklists, scripts and coaching notes in
+   sc_coaching. Admin only; the database refuses everyone else.
+   =================================================================== */
+const CO_KINDS=[['checklist','Checklists','checklist'],['script','Scripts','script'],['note','Notes','note']];
+S.coach={kind:'checklist',rows:null,open:{},draft:null,person:'',err:'',loading:false,busy:false};
+function coEnsure(){
+  const c=S.coach; if(c.rows||c.loading||c.err) return;
+  c.loading=true;
+  SB.from('sc_coaching').select('*').order('created_at').then(({data,error})=>{
+    c.loading=false;
+    if(error) c.err=error.message; else c.rows=data||[];
+    if(S.tab==='coaching') render();
+  });
+}
+const coFind=id=>(S.coach.rows||[]).find(r=>r.id===id);
+const coLines=r=>String(r.body||'').split('\n').map(x=>x.trim()).filter(Boolean);
+function coKind(k){ const c=S.coach; if(c.draft&&!confirm('Discard what you are writing?')) return; c.kind=k; c.draft=null; render(); }
+function coPerson(v){ S.coach.person=v; render(); }
+function coToggle(id){ S.coach.open[id]=!S.coach.open[id]; render(); }
+function coRetry(){ S.coach.err=''; render(); }
+function coEdit(id){
+  const c=S.coach, r=id?coFind(id):null;
+  c.draft=r?{id:r.id,title:r.title,body:r.body,person:r.person,day:r.day||''}
+           :{id:null,title:'',body:'',person:c.kind==='note'?c.person:'',day:c.kind==='note'?ymd(new Date()):''};
+  render(); window.scrollTo(0,0);
+}
+function coField(k,v){ if(S.coach.draft) S.coach.draft[k]=v; }
+function coCancel(){ S.coach.draft=null; render(); }
+async function coSave(){
+  const c=S.coach, d=c.draft; if(!d||c.busy) return;
+  const note=c.kind==='note';
+  if(note?!(d.person.trim()&&d.body.trim()):!d.title.trim()){ alert(note?'Add a name and the note.':'Add a title.'); return; }
+  const row={title:d.title.trim(),body:d.body,person:d.person.trim(),day:d.day||null,updated_at:new Date().toISOString()};
+  c.busy=true;
+  try{
+    const q=d.id?SB.from('sc_coaching').update(row).eq('id',d.id):SB.from('sc_coaching').insert(Object.assign({kind:c.kind},row));
+    const saved=await run(q.select().single());
+    if(d.id) c.rows=c.rows.map(r=>r.id===saved.id?saved:r); else c.rows.push(saved);
+    c.open[saved.id]=true; c.draft=null;
+    if(note&&c.person&&c.person!==saved.person) c.person='';
+  }catch(e){} finally{ c.busy=false; }
+  render();
+}
+async function coDelete(id){
+  if(!confirm('Delete this? This cannot be undone.')) return;
+  const c=S.coach;
+  try{ await run(SB.from('sc_coaching').delete().eq('id',id)); c.rows=c.rows.filter(r=>r.id!==id); c.draft=null; render(); }catch(e){}
+}
+async function coSaveDone(r,done){
+  const before=r.done; r.done=done; render();
+  try{ await run(SB.from('sc_coaching').update({done:done,updated_at:new Date().toISOString()}).eq('id',r.id)); }
+  catch(e){ r.done=before; render(); }
+}
+function coTick(id,i){
+  const r=coFind(id); if(!r) return;
+  const line=coLines(r)[i], done=Array.isArray(r.done)?r.done:[];
+  coSaveDone(r,done.includes(line)?done.filter(x=>x!==line):done.concat(line));
+}
+function coClear(id){ const r=coFind(id); if(r) coSaveDone(r,[]); }
+async function coCopy(id){
+  const r=coFind(id); if(!r) return;
+  try{ await navigator.clipboard.writeText(r.body); saving('on','Copied'); }
+  catch(e){ saving('err','Could not copy'); }
+}
+function coachFormHtml(){
+  const c=S.coach, d=c.draft, note=c.kind==='note', one=CO_KINDS.find(k=>k[0]===c.kind)[2];
+  const lbl=t=>'<div class="eyebrow" style="margin:12px 0 6px">'+t+'</div>';
+  let h='<div class="card">';
+  if(note){
+    const names=[...new Set(c.rows.filter(r=>r.kind==='note').map(r=>r.person))].sort();
+    h+=lbl('Who')+'<input class="formfld" list="coNames" value="'+esc(d.person)+'" oninput="coField(\'person\',this.value)">'
+      +'<datalist id="coNames">'+names.map(n=>'<option value="'+esc(n)+'">').join('')+'</datalist>'
+      +lbl('Date')+'<input class="formfld" type="date" value="'+esc(d.day)+'" oninput="coField(\'day\',this.value)">';
+  } else h+=lbl('Title')+'<input class="formfld" value="'+esc(d.title)+'" oninput="coField(\'title\',this.value)">';
+  h+=lbl(c.kind==='checklist'?'Steps, one per line':(note?'Note':'Script'))
+    +'<textarea class="formfld" rows="10" oninput="coField(\'body\',this.value)">'+esc(d.body)+'</textarea>'
+    +'<div class="cardact"><button class="pick" style="color:var(--accent)" onclick="coSave()">Save '+one+'</button>'
+    +'<button class="pick" onclick="coCancel()">Cancel</button>'
+    +(d.id?'<button class="pick" style="color:var(--alert)" onclick="coDelete(\''+d.id+'\')">Delete</button>':'')
+    +'</div></div>';
+  return h;
+}
+function coachCardHtml(r){
+  const open=!!S.coach.open[r.id], done=Array.isArray(r.done)?r.done:[];
+  const lines=coLines(r), n=lines.filter(l=>done.includes(l)).length;
+  const title=r.kind==='note'?r.person:r.title;
+  const meta=r.kind==='checklist'?n+' of '+lines.length+' done':(r.kind==='note'&&r.day?new Date(r.day+'T12:00:00').toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'}):'');
+  let h='<div class="card"><button onclick="coToggle(\''+r.id+'\')" style="display:block;width:100%;text-align:left">'
+    +'<div style="font-size:calc(17px*var(--z));font-weight:700">'+esc(title)+'</div>'
+    +(meta?'<div style="font-size:calc(13px*var(--z));color:var(--muted);margin-top:4px">'+esc(meta)+'</div>':'')+'</button>';
+  if(!open) return h+'</div>';
+  if(r.kind==='checklist'){
+    h+='<div style="margin-top:10px">'+lines.map((l,i)=>{
+      const on=done.includes(l);
+      return '<button onclick="coTick(\''+r.id+'\','+i+')" style="display:flex;gap:12px;align-items:center;width:100%;text-align:left;padding:9px 0">'
+        +'<span class="st'+(on?' on':'')+'">'+(on?'&#10003;':'')+'</span><span style="flex:1;line-height:1.4">'+esc(l)+'</span></button>';
+    }).join('')+'</div>';
+  } else h+='<div style="margin-top:10px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55">'+esc(r.body)+'</div>';
+  h+='<div class="cardact"><button class="pick" onclick="coEdit(\''+r.id+'\')">Edit</button>'
+    +(r.kind==='script'?'<button class="pick" onclick="coCopy(\''+r.id+'\')">Copy</button>':'')
+    +(r.kind==='checklist'&&n?'<button class="pick" onclick="coClear(\''+r.id+'\')">Uncheck all</button>':'')
+    +'</div></div>';
+  return h;
+}
+function coachingHtml(){
+  const c=S.coach;
+  let h='<div class="h1">Coaching</div><div class="sub">Only you can see this.</div>'
+    +'<div class="tabs">'+CO_KINDS.map(k=>'<button class="tab'+(c.kind===k[0]?' on':'')+'" onclick="coKind(\''+k[0]+'\')">'+k[1]+'</button>').join('')+'</div>';
+  if(c.err) return h+'<div class="card" style="color:var(--alert)">'+esc(c.err)+'<div class="cardact"><button class="pick" onclick="coRetry()">Try again</button></div></div>';
+  if(!c.rows) return h+'<div class="empty">Loading...</div>';
+  if(c.draft) return h+coachFormHtml();
+  let list=c.rows.filter(r=>r.kind===c.kind);
+  if(c.kind==='note'){
+    const names=[...new Set(list.map(r=>r.person))].sort();
+    if(c.person&&!names.includes(c.person)) c.person='';
+    if(names.length>1) h+='<select class="formfld" style="margin-bottom:12px" onchange="coPerson(this.value)"><option value="">Everyone</option>'
+      +names.map(n=>'<option value="'+esc(n)+'"'+(n===c.person?' selected':'')+'>'+esc(n)+'</option>').join('')+'</select>';
+    if(c.person) list=list.filter(r=>r.person===c.person);
+    list=list.slice().sort((a,b)=>String(b.day||'').localeCompare(String(a.day||'')));
+  }
+  h+=list.length?list.map(coachCardHtml).join(''):'<div class="empty">Nothing here yet.</div>';
+  return h+'<button class="bigbtn" onclick="coEdit()">+ New '+CO_KINDS.find(k=>k[0]===c.kind)[2]+'</button>';
+}
+
 function render(){
   const app=$("app");
   app.classList.toggle('narrow',S.tab==='settings'||S.tab==='items'||S.tab==='score'||!(S.template&&S.card)&&S.template);
@@ -2422,7 +2548,13 @@ function render(){
     app.innerHTML=settingsHtml()+footerHtml();
     return;
   }
-  if(S.tab==='activity'&&S.template&&S.card) S.tab='checkin';
+  if((S.tab==='activity'||S.tab==='coaching')&&S.template&&S.card) S.tab='checkin';
+  if(S.tab==='coaching'&&!S.isAdmin) S.tab='home';
+  if(S.tab==='coaching'){
+    renderNav(homeTabs()); setHeader(); coEnsure();
+    app.innerHTML=coachingHtml()+footerHtml();
+    return;
+  }
   if(S.tab==='activity'){
     renderNav(homeTabs());
     app.innerHTML=activityHtml()+footerHtml();
